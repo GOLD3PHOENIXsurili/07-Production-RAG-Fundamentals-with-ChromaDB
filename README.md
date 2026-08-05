@@ -20,211 +20,526 @@ Project 7 → Chunking + Embeddings + Vector DB + Similarity Search  ← you are
 
 ---
 
+# Production RAG with ChromaDB — Chunking, Embeddings & Vector Search
+
+A Retrieval-Augmented Generation (RAG) pipeline for chatting with a PDF,
+built from first principles: text extraction, chunking, embedding
+generation with Sentence Transformers, vector storage and approximate
+nearest-neighbor search with ChromaDB, and grounded answer generation
+with an LLM.
+
+This document explains not just *how to run* the system, but *how it
+works internally* — the algorithms, data structures, and trade-offs
+involved — at a level useful both to someone learning RAG for the first
+time and to someone who wants to be able to defend these design decisions
+in a system-design interview.
+
+---
+
 ## Table of Contents
 
-1. [Why this project exists](#1-why-this-project-exists)
-2. [The architecture](#2-the-architecture)
-3. [Project structure](#3-project-structure)
-4. [Technologies used](#4-technologies-used)
-5. [Installation](#5-installation)
-6. [Environment variables](#6-environment-variables)
-7. [Running it](#7-running-it)
-8. [Concept: Chunking](#8-concept-chunking)
-9. [Concept: Chunk overlap](#9-concept-chunk-overlap)
-10. [Concept: Embeddings](#10-concept-embeddings)
-11. [Concept: Vector databases (ChromaDB)](#11-concept-vector-databases-chromadb)
-12. [Concept: Similarity search](#12-concept-similarity-search)
-13. [Concept: Semantic search vs. keyword search](#13-concept-semantic-search-vs-keyword-search)
-14. [Two phases: Indexing vs. Retrieval](#14-two-phases-indexing-vs-retrieval)
-15. [Case study: running this on a real research paper](#15-case-study-running-this-on-a-real-research-paper)
-16. [Why the retrieval quality wasn't great — and why that's OK](#16-why-the-retrieval-quality-wasnt-great--and-why-thats-ok)
-17. [Honest rating](#17-honest-rating)
-18. [Current limitations](#18-current-limitations)
-19. [Debugging: seeing what got retrieved](#19-debugging-seeing-what-got-retrieved)
-20. [Good test questions for your own PDF](#20-good-test-questions-for-your-own-pdf)
-21. [Roadmap: where this goes next](#21-roadmap-where-this-goes-next)
-22. [License & author](#22-license--author)
+1. [Problem statement](#1-problem-statement)
+2. [System architecture](#2-system-architecture)
+3. [End-to-end algorithm](#3-end-to-end-algorithm)
+4. [Chunking](#4-chunking)
+5. [Embeddings](#5-embeddings)
+6. [ChromaDB internals](#6-chromadb-internals)
+7. [Approximate nearest-neighbor search](#7-approximate-nearest-neighbor-search)
+8. [Retrieval and prompt construction](#8-retrieval-and-prompt-construction)
+9. [Complexity analysis](#9-complexity-analysis)
+10. [Design trade-offs](#10-design-trade-offs)
+11. [Failure modes](#11-failure-modes)
+12. [Setup](#12-setup)
+13. [Usage](#13-usage)
+14. [Project structure](#14-project-structure)
+15. [Extending this system](#15-extending-this-system)
 
 ---
 
-## 1. Why this project exists
+## 1. Problem statement
 
-Project 6 proved the core idea behind document-aware AI: an LLM can answer
-questions about a document if you paste the document's text into the
-prompt (**context injection**). But it did this the most naive way
-possible — by sending the *entire* PDF, every single time, for every
-single question:
+An LLM's knowledge is fixed at training time and bounded by its context
+window at inference time. To answer questions about an arbitrary document,
+one of two things must happen:
+
+1. **Fine-tune** the model on the document — expensive, slow, and
+   impractical for a document that changes or for a one-off query.
+2. **Inject relevant context** into the prompt at inference time — cheap,
+   instant, and requires no model training.
+
+The naive version of (2) is to inject the *entire* document into every
+prompt. This works until the document exceeds the model's context window
+or the provider's per-request token limit, and it is wasteful even when
+it does fit: a 300-page document contains, at most, a few paragraphs
+relevant to any single question, yet the naive approach pays the token
+cost of all 300 pages on every request.
+
+**RAG solves this by treating context injection as a search problem
+rather than a "send everything" problem**: index the document once,
+retrieve only the top-k relevant fragments per query, and inject only
+those fragments into the prompt.
 
 ```
-Paper (300 pages)
-      │
-      ▼
-Entire Paper
-      │
-      ▼
-     LLM
-      │
-      ▼
-   Answer
+Naive context injection            Retrieval-Augmented Generation
+────────────────────────            ───────────────────────────────
+Document                            Document
+   │                                    │
+   ▼                                    ▼
+Entire document text                Chunk → Embed → Index (once)
+   │                                    │
+   ▼                                    ▼
+LLM (every query)                   Query → Embed → Search → Top-K
+                                         │
+                                         ▼
+                                     LLM (every query, small input)
 ```
 
-That has real, measurable problems:
-
-- ❌ **Slow** — more input tokens means more time before the model can
-  even start answering
-- ❌ **Expensive** — most APIs charge per token; you're paying to
-  re-send the whole document for a question that might only need one
-  paragraph
-- ❌ **Wastes tokens** — most of a 300-page paper is irrelevant to any
-  one question
-- ❌ **Context window limits** — eventually the document alone won't
-  fit, no matter how the prompt is written
-- ❌ **Doesn't scale** — this approach falls apart completely past a
-  few dozen pages
-
-Project 7 solves this by sending **only the relevant paragraphs** instead
-of the whole document. That one change — *retrieve first, then generate*
-— is the entire idea behind **Retrieval-Augmented Generation (RAG)**, and
-it's the architecture behind essentially every real "chat with your
-documents" product you've used.
+The rest of this document is about the right-hand side.
 
 ---
 
-## 2. The architecture
+## 2. System architecture
 
-RAG naturally splits into two separate pipelines that run at different
-times: **indexing** (done once, when a document is loaded) and
-**retrieval** (done every time a question is asked). Seeing them as one
-long diagram makes the split clear:
+RAG decomposes into two pipelines that execute at different times and at
+different frequencies. Conflating them is a common source of bugs (see
+§11), so the separation is treated as a first-class design constraint
+here, not an implementation detail.
 
-```
-                 PDF
-                  │
-                  ▼
-          Extract Text
-                  │
-                  ▼
-         Split into Chunks
-                  │
-                  ▼
-      Generate Embeddings
-                  │
-                  ▼
-       Store in ChromaDB
-════════════════════════════════════ (indexing ends here — runs once)
-
-           User Question
-                  │
-                  ▼
-   Convert Question to Embedding
-                  │
-                  ▼
-        Similarity Search
-                  │
-                  ▼
-       Retrieve Top-K Chunks
-                  │
-                  ▼
-       Build Context Prompt
-                  │
-                  ▼
-              Groq LLM
-                  │
-                  ▼
-          Stream Response
-                  │
-                  ▼
-       (loop for next question — indexing is NOT repeated)
-```
-
-This is the single most important diagram in the whole project. Compare it
-to Project 6's:
+### Indexing pipeline — executes once per document
 
 ```
-PROJECT 6                          PROJECT 7
-──────────                          ──────────
-Paper                                Paper
-  │                                    │
-  ▼                                    ▼
-Entire Paper                         Chunks
-  │                                    │
-  ▼                                    ▼
- LLM                                Embeddings
-                                       │
-                                       ▼
-                                    Vector DB
-                                       │
-                                       ▼
-                                 Retrieve Top 3 Chunks
-                                       │
-                                       ▼
-                                      LLM
+PDF
+ │
+ ▼
+Text Extraction (pypdf)
+ │
+ ▼
+Chunking (fixed-size, with overlap)
+ │
+ ▼
+Embedding Generation (Sentence Transformer, batched)
+ │
+ ▼
+Vector Storage (ChromaDB collection)
 ```
 
-Once you see this side by side, the reason Project 7 exists becomes
-obvious: instead of showing the model *everything and hoping it finds the
-answer*, you do the finding yourself, ahead of time, with math.
+### Query pipeline — executes once per user question
+
+```
+User Question
+ │
+ ▼
+Embedding Generation (same model, same vector space)
+ │
+ ▼
+Approximate Nearest-Neighbor Search (ChromaDB)
+ │
+ ▼
+Top-K Chunk Retrieval
+ │
+ ▼
+Prompt Construction (system prompt + retrieved chunks + question)
+ │
+ ▼
+LLM Inference (streamed)
+ │
+ ▼
+Answer
+```
+
+The cost asymmetry between these two pipelines is the entire point of
+this architecture: indexing is O(document size) and paid once; querying
+is O(log n) (with an ANN index — see §7) and paid per question,
+independent of document size.
 
 ---
 
-## 3. Project structure
+## 3. End-to-end algorithm
+
+At a systems level, ignoring library-specific syntax:
 
 ```
-07-Production-RAG-with-Vector-Database/
-│
-├── main.py
-├── requirements.txt
-├── .env
-├── .env.example
-├── .gitignore
-├── README.md
-│
-└── db/                  ← ChromaDB's persistent storage lives here
+INDEX(document):
+    text        = extract_text(document)
+    chunks      = split(text, chunk_size, overlap)
+    embeddings  = embed_model.encode(chunks)          # batched
+    vector_db.upsert(ids, embeddings, documents=chunks)
+
+QUERY(question, k):
+    q_embedding = embed_model.encode([question])
+    results     = vector_db.query(q_embedding, top_k=k)
+    context     = join(results.documents)
+    prompt      = system_prompt + context + question
+    return llm.generate(prompt, stream=True)
 ```
+
+Two properties worth internalizing:
+
+- `INDEX` and `QUERY` use the **same embedding model** — mixing models
+  (or even different versions of the same model) produces vectors in
+  incompatible spaces, and similarity scores become meaningless.
+- `QUERY` never re-touches the raw document or re-runs `INDEX`. Everything
+  it needs was precomputed during indexing.
 
 ---
 
-## 4. Technologies used
+## 4. Chunking
 
-| Tool | Role |
-|---|---|
-| **Python** | Everything glues together here |
-| **pypdf** | Extracts raw text from the PDF |
-| **Sentence Transformers** (`all-MiniLM-L6-v2`) | Turns text into embeddings — runs locally, free, no API key |
-| **ChromaDB** | Stores embeddings and performs similarity search |
-| **Groq + OpenAI SDK** | Sends the final prompt (question + retrieved chunks) to the LLM and streams the answer |
-| **Tkinter** | Native file picker for choosing a PDF |
+### Why chunk at all
 
-### Why Sentence Transformers instead of an embeddings API?
+Embedding models have a maximum input length, and — independent of that
+limit — retrieval precision degrades as chunks grow larger, because a
+large chunk's embedding is an average over many, possibly unrelated,
+ideas ("semantic dilution"). Smaller, more focused chunks produce
+embeddings that represent a single coherent idea, which is what makes
+retrieval precise.
 
-| | OpenAI/Groq Embeddings API | Sentence Transformers (used here) |
+### Strategy used here: fixed-size character chunking with overlap
+
+```python
+CHUNK_SIZE = 500   # characters
+OVERLAP    = 100   # characters
+```
+
+```
+Document text (N characters)
+[0 ────────────── 500]
+              [400 ────────────── 900]
+                            [800 ────────────── 1300]
+```
+
+Each window advances by `CHUNK_SIZE - OVERLAP` characters, so consecutive
+chunks share a `OVERLAP`-character boundary region.
+
+**Why overlap matters:** without it, a sentence (or a mathematical
+statement, or a definition) that straddles a cut point is split across
+two chunks, and neither chunk's embedding fully represents the idea:
+
+```
+No overlap:
+  Chunk i:    "...the controller guarantees convergence within"
+  Chunk i+1:  "finite time using a data-driven adaptive law..."
+
+With overlap:
+  Chunk i:    "...the controller guarantees convergence within
+               finite time using a data-driven"
+  Chunk i+1:  "convergence within finite time using a data-driven
+               adaptive law..."
+```
+
+With overlap, at least one chunk contains the full idea intact.
+
+### Why this strategy is naive, and what production systems do instead
+
+Character-count chunking has no notion of sentence, paragraph, or section
+boundaries — it will cut mid-word if the character count lands there.
+Production systems typically chunk on structural or semantic boundaries
+instead:
+
+| Strategy | Boundary respected | Cost |
 |---|---|---|
-| Quality | Higher, production-grade | Good enough for learning and small documents |
-| Cost | Costs money per call | Free |
-| Dependencies | Another external API | Runs entirely on your machine |
-| Setup | Needs an API key | Needs nothing but a `pip install` |
-| Best for | Production systems | Understanding what's actually happening |
+| Fixed character count (used here) | None | O(n), trivial |
+| Sentence-aware / recursive splitting | Sentences, paragraphs | O(n), needs a sentence tokenizer |
+| Token-aware splitting | Model's actual tokenizer | O(n), avoids truncation mismatches between chunking and the embedding model's tokenizer |
+| Semantic chunking | Topic/embedding-similarity shifts | O(n log n) or worse — requires embedding sentences first to detect topic boundaries |
+| Layout-aware (PDF-specific) | Headings, sections, tables | Requires a document layout parser, not just raw text |
 
-Since the goal here is to *understand* embeddings rather than just consume
-them as a black box, running the model locally — where you can watch it
-download weights and generate vectors yourself — is the better teaching
-choice. In a production project later, you'd likely swap this for a
-hosted embedding API for better quality and scale.
+Chunk size and overlap are hyperparameters with a direct precision/recall
+trade-off: smaller chunks improve precision (each embedding represents
+one focused idea, so a false-positive match on an unrelated topic is
+less likely) but hurt recall (an answer that spans multiple sentences may
+not fit in any single chunk); larger chunks do the reverse. There's no
+universally correct value — it's tuned against the retrieval evaluation
+metrics in §9.
 
 ---
 
-## 5. Installation
+## 5. Embeddings
+
+### Definition
+
+An embedding is a function `f: text → R^d` that maps a piece of text to a
+dense vector in `d`-dimensional space, trained such that semantically
+similar text maps to nearby vectors and dissimilar text maps to distant
+vectors.
+
+```
+"The cat is sleeping"  → [0.18, -0.52, 0.73, ..., -0.31]   (384-dim)
+"The dog is sleeping"  → [0.21, -0.48, 0.69, ..., -0.29]   (close to above)
+"Stock prices rose"    → [0.91,  0.03, -0.66, ...,  0.44]  (far from both)
+```
+
+### Model used: `all-MiniLM-L6-v2` (Sentence Transformers)
+
+| Property | Value |
+|---|---|
+| Output dimensionality | 384 |
+| Max input tokens | 256 (longer input is truncated) |
+| Architecture | 6-layer distilled BERT, mean-pooled |
+| Runs | Locally, CPU or GPU, no API call |
+| Trained objective | Contrastive learning on sentence-pair similarity |
+
+### Why this model, and the trade-off it represents
+
+| | Local model (used here) | Hosted embedding API |
+|---|---|---|
+| Latency | No network round-trip | Network round-trip per batch |
+| Cost | Free, one-time compute | Per-token billing |
+| Quality / dimensionality | Lower-dimensional, less training data than large hosted models | Typically higher-dimensional, trained on more data |
+| Operational dependency | None | Requires API availability, rate limits apply |
+| Reproducibility | Fully deterministic, versioned locally | Model version can change server-side without notice |
+
+Dimensionality itself is a trade-off: higher-dimensional embeddings can
+encode more nuance but cost more to store and compare (storage and
+distance-computation cost both scale linearly with `d`); 384 dimensions
+is a reasonable middle ground for a learning-scale corpus.
+
+### Critical invariant
+
+The same model (and the same model version/checksum) must be used to
+embed both the corpus at index time and the query at search time. Vector
+spaces are not portable across models — comparing a vector from model A
+against vectors from model B produces numerically valid but semantically
+meaningless similarity scores.
+
+---
+
+## 6. ChromaDB internals
+
+ChromaDB is an embedding database: a system purpose-built to store
+vectors alongside their source text and metadata, and to answer "find me
+the k vectors closest to this query vector" efficiently.
+
+### Data model
+
+A **collection** is ChromaDB's unit of organization — conceptually
+analogous to a table. Each record in a collection has four parts:
+
+| Field | Purpose |
+|---|---|
+| `id` | Unique identifier for the chunk |
+| `embedding` | The dense vector (must match the collection's configured dimensionality) |
+| `document` | The original chunk text, returned alongside search results |
+| `metadata` (optional) | Structured fields — page number, section, source filename — usable as query filters |
+
+```python
+collection.add(
+    ids=chunk_ids,
+    embeddings=chunk_embeddings,
+    documents=chunk_texts,
+)
+
+results = collection.query(
+    query_embeddings=[question_embedding],
+    n_results=k,
+)
+```
+
+### Distance metric
+
+ChromaDB supports multiple distance functions, configured per collection:
+
+| Metric | Formula (conceptually) | Use case |
+|---|---|---|
+| **Cosine similarity** (default in most Sentence Transformer workflows) | Angle between vectors, magnitude-independent | Standard for text embeddings — captures direction (meaning), not vector length |
+| **L2 (Euclidean)** | Straight-line distance | Sensitive to vector magnitude — meaningful only if embeddings are normalized |
+| **Inner product (dot product)** | Raw dot product | Fastest to compute; equivalent to cosine similarity if vectors are pre-normalized to unit length |
+
+For normalized embeddings (unit vectors), cosine similarity and inner
+product ranking are mathematically equivalent — many systems normalize
+once at embedding time and then use the cheaper dot product at query
+time, avoiding a per-query normalization cost.
+
+### Persistence
+
+ChromaDB can run in-memory (ephemeral, lost on process exit) or with a
+persistent client backed by local storage (`db/` in this project) using
+SQLite for metadata and a binary format for the vector index — meaning
+the indexing pipeline (§2) doesn't need to re-run every time the
+application starts, only when the source document changes.
+
+### Why a vector database instead of a regular database or an array
+
+A relational database's indexes (B-trees, hash indexes) are built for
+exact-match or range queries on scalar values — they have no mechanism
+for "find the nearest point in 384-dimensional space." A naive in-memory
+array with a linear scan *can* answer that query correctly, but it does
+so in O(n·d) time — see §7 for why that doesn't scale, and why ChromaDB
+uses an approximate index instead.
+
+---
+
+## 7. Approximate nearest-neighbor search
+
+### The exact problem
+
+Given a query vector `q` and `n` stored vectors, find the `k` vectors
+with the smallest distance to `q`.
+
+**Brute-force exact solution:** compute the distance from `q` to every
+stored vector, sort, take the top `k`. This is correct but costs `O(n·d)`
+per query — for a corpus of a few thousand chunks this is fine; for
+millions of chunks (or thousands of queries per second) it becomes the
+system's bottleneck.
+
+### The approximate solution: HNSW
+
+ChromaDB uses **HNSW (Hierarchical Navigable Small World graphs)** as its
+default index structure — the same algorithm used by most production
+vector databases (Pinecone, Weaviate, Qdrant, FAISS's `HNSWFlat`).
+
+Conceptually, HNSW builds a multi-layer graph over the stored vectors:
+
+```
+Layer 2 (sparse)     ●───────────────●
+                       \             /
+Layer 1 (denser)      ●───●───●───●───●
+                       |   |   |   |   |
+Layer 0 (all points)  ●─●─●─●─●─●─●─●─●─●─●
+```
+
+- The top layer is sparse, containing a small subset of points with
+  long-range connections — this lets a search jump close to the target
+  region quickly.
+- Each lower layer is progressively denser, refining the search.
+- A query starts at the top layer, greedily walks toward the closest
+  neighbor at each layer, then descends — narrowing in on the true
+  nearest neighbors without ever touching the full dataset.
+
+This trades a small amount of accuracy (it's *approximate* — it can
+occasionally miss the true nearest neighbor in favor of a very close one)
+for a large speed win: **query time is roughly `O(log n)`** instead of
+`O(n)`, at the cost of extra memory for the graph structure and
+`O(n log n)` one-time index build cost.
+
+### Why "approximate" is an acceptable trade-off here
+
+RAG retrieval doesn't require the mathematically exact top-k — it
+requires *relevant* chunks. A near-neighbor that HNSW returns instead of
+the true nearest neighbor is, in practice, still semantically close
+enough to be useful. This is a recall/latency trade-off explicitly chosen
+in exchange for scalability, and it's a very common one to be asked to
+articulate in a system-design interview: *exact nearest neighbor doesn't
+scale past a few thousand-to-million vectors; approximate methods (HNSW,
+IVF, product quantization) are what make vector search viable at scale.*
+
+---
+
+## 8. Retrieval and prompt construction
+
+Once the top-k chunks are retrieved, they're concatenated and injected
+into the prompt exactly like Project 6's context injection — the
+difference is *what* gets injected, not the injection mechanism itself:
+
+```
+System Prompt:
+    "Answer only using the provided context. If the answer isn't
+     present, say so explicitly."
+
+Context:
+    [Chunk 3] ...
+    [Chunk 41] ...
+    [Chunk 12] ...
+
+Question:
+    "What is the output tuning factor?"
+```
+
+This keeps the prompt small — typically a few hundred to a couple
+thousand tokens, regardless of the source document's total length — and
+grounds the model's answer in only the retrieved material, preserving the
+hallucination-prevention property from the naive context-injection
+version while removing its scalability problem.
+
+---
+
+## 9. Complexity analysis
+
+| Operation | Naive context injection (Project 6) | This project (RAG) |
+|---|---|---|
+| Per-query token cost | O(document size) | O(k · chunk size), constant w.r.t. document size |
+| Per-query latency | Grows with document size | Dominated by O(log n) ANN search + small LLM call |
+| One-time indexing cost | None | O(document size) for extraction + chunking + embedding |
+| Storage overhead | None | O(n · d) for n chunks, d-dimensional embeddings |
+| Scalability ceiling | Model's context window | Bounded by vector index capacity, not context window |
+
+**Retrieval quality metrics** (used to evaluate whether the top-k chunks
+are actually the right ones, independent of the LLM's final answer):
+
+- **Recall@k** — of all chunks that are truly relevant to a query, what
+  fraction appear in the top-k retrieved?
+- **Precision@k** — of the k retrieved chunks, what fraction are
+  actually relevant?
+- **Mean Reciprocal Rank (MRR)** — for the first relevant result, the
+  average of `1 / rank` across queries — rewards relevant results
+  appearing earlier, not just present somewhere in the top-k.
+
+These are the metrics a production RAG evaluation harness would track
+before and after any change to chunking strategy, embedding model, or `k`.
+
+---
+
+## 10. Design trade-offs
+
+| Decision | Choice made here | Alternative | Trade-off |
+|---|---|---|---|
+| Chunking | Fixed character count + overlap | Sentence/semantic/layout-aware | Simplicity vs. boundary awareness |
+| Embedding model | Local Sentence Transformer | Hosted embedding API | Cost/latency/reproducibility vs. embedding quality |
+| Vector index | ChromaDB (HNSW, approximate) | Brute-force exact search | Scalability vs. exact recall |
+| Retrieval | Single-shot top-k | Re-ranking, hybrid (BM25 + vector) | Simplicity vs. precision |
+| Prompt construction | Static top-k concatenation | Agentic / iterative retrieval | Predictable cost vs. adaptive depth |
+
+None of these choices are wrong for a learning-scale project — they're
+the same trade-offs a production system makes, just resolved in favor of
+simplicity and transparency rather than maximum retrieval quality.
+
+---
+
+## 11. Failure modes
+
+Understanding *why* retrieval can return a wrong or incomplete answer is
+as important as understanding the happy path.
+
+**Mid-boundary chunk splits.** Character-count chunking can cut a
+sentence or definition in half, so neither resulting chunk's embedding
+fully represents the idea it contains — reducing the odds either one
+ranks highly for a query about that idea.
+
+**Rank ≠ relevance.** Approximate nearest-neighbor search returns the
+vectors *closest* to the query embedding — closeness in vector space
+correlates with, but doesn't guarantee, being the single best answer to
+the question. The most relevant chunk can rank below a merely-adjacent
+one.
+
+**Fixed top-k visibility.** If the correct answer isn't present in any of
+the k retrieved chunks, the LLM has no way to find it — it will (and,
+per the system prompt, should) report that the answer isn't in the
+document, even if the answer does exist elsewhere in the source. This is
+a *correct* refusal given the information the model was given, not a
+hallucination.
+
+**Vector space mismatch.** Embedding the query with a different model (or
+model version) than was used to embed the corpus silently produces
+meaningless similarity scores — no error is raised, but every ranking is
+wrong.
+
+**Memory accumulation across queries.** If retrieval results are appended
+to a growing conversation-history list per-turn (rather than being
+retrieved fresh per query, as in this design), the prompt grows with
+every question, eventually exceeding the context window — the same
+failure mode covered in Project 6's naive context-injection design,
+resurfacing if retrieval and memory are combined carelessly.
+
+---
+
+## 12. Setup
 
 ```bash
-git clone https://github.com/yourusername/07-Production-RAG-with-Vector-Database.git
-cd 07-Production-RAG-with-Vector-Database
+git clone <repository-url>
+cd production-rag-with-vector-database
 
 python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-# macOS / Linux
-source .venv/bin/activate
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 
 pip install -r requirements.txt
 ```
@@ -239,540 +554,61 @@ chromadb
 sentence-transformers
 ```
 
----
-
-## 6. Environment variables
-
 Create a `.env` file:
 
 ```env
 GROQ_API_KEY=your_api_key_here
 ```
 
-Get a free key at [console.groq.com](https://console.groq.com).
-
 ---
 
-## 7. Running it
+## 13. Usage
 
 ```bash
 python main.py
 ```
 
-On first run, you'll see the embedding model download and load, then a
-file picker opens — choose any PDF. The script extracts the text, splits
-it into chunks, embeds every chunk, and stores them in ChromaDB. Once
-that's done, you can start asking questions:
+On first run: the embedding model downloads and loads, a file picker
+opens for PDF selection, and the indexing pipeline (§2) runs once. After
+that, ask questions in a loop:
 
 ```
-Ask a question about the PDF: What is the proposed controller?
-Ask a question about the PDF: Explain Theorem 1.
-Ask a question about the PDF: Summarize this paper.
+Ask a question about the PDF: What is the proposed method?
+Ask a question about the PDF: Explain the main theorem.
 Ask a question about the PDF: exit
 ```
 
-Unlike Project 6, indexing (extract → chunk → embed → store) only happens
-**once**, right after you pick the PDF — not on every question. Only
-retrieval (embed the question → search → grab top chunks) repeats per
-question, which is exactly why this scales so much better.
+Set `DEBUG = True` in the script to print retrieved chunks alongside each
+answer — useful for diagnosing the failure modes in §11 against your own
+document.
 
 ---
 
-## 8. Concept: Chunking
-
-An LLM (and a vector database) works far better with small, focused pieces
-of text than with one giant blob. **Chunking** is the process of splitting
-a long document into smaller pieces before doing anything else with it.
+## 14. Project structure
 
 ```
-Entire PDF (25,000+ characters)
-              │
-              ▼
-   ┌─────────┬─────────┬─────────┬─────────┐
-   │ Chunk 1  │ Chunk 2  │ Chunk 3  │ Chunk 4  │  ...
-   └─────────┴─────────┴─────────┴─────────┘
+production-rag-with-vector-database/
+├── main.py             # indexing + retrieval + generation pipeline
+├── requirements.txt
+├── .env.example
+├── README.md
+└── db/                  # ChromaDB persistent storage (created on first run)
 ```
-
-Why bother?
-
-- **Smaller prompts** — you only ever send a handful of chunks to the
-  LLM, not the whole document
-- **Faster inference** — fewer tokens in, faster response
-- **Lower cost** — you pay for far fewer tokens per question
-- **Better retrieval granularity** — a vector database can only tell you
-  "chunk 12 is the closest match," so the smaller and more focused each
-  chunk is, the more precise that match can be
-
-This project uses the simplest possible strategy: **fixed-size character
-chunking** — cut the text every `CHUNK_SIZE` characters (e.g. 500), with
-some overlap between consecutive chunks (see §9). It's easy to understand
-and implement, but it has a real weakness worth knowing up front: it has
-no idea what a sentence, paragraph, or heading is — it just counts
-characters and cuts. §16 walks through exactly what that costs you in
-practice.
 
 ---
 
-## 9. Concept: Chunk overlap
+## 15. Extending this system
 
-If you chunk with zero overlap, you risk slicing a sentence — or an idea
-— cleanly in half:
+Each limitation in §11 maps to a concrete, well-studied fix:
 
-```
-Without overlap:
-
-Chunk 1: "...guarantees convergence within finite time. The proposed
-           controller"
-Chunk 2: "achieves this by using a data-driven adaptive law..."
-```
-
-Neither chunk alone fully explains *what* the controller achieves — the
-sentence that connects them got split apart by an arbitrary character
-count. Overlap fixes this by letting consecutive chunks share a small
-window of text:
-
-```
-With overlap (e.g. 100 characters):
-
-Chunk 1: "...guarantees convergence within finite time. The proposed
-           controller achieves this by using a"
-Chunk 2: "he proposed controller achieves this by using a data-driven
-           adaptive law..."
-```
-
-Now the connecting sentence is fully present in at least one chunk. This
-project uses `CHUNK_SIZE = 500` with `OVERLAP = 100` characters — a
-reasonable, if imperfect, starting point (see §16 for where it still
-falls short).
-
----
-
-## 10. Concept: Embeddings
-
-An **embedding** is a way of converting a piece of text into a list of
-numbers (a *vector*) that represents its *meaning* — not its exact
-wording.
-
-```
-"The cat is sleeping."
-        │
-        ▼ (Sentence Transformer)
-[0.18, -0.52, 0.73, 0.09, ..., -0.31]     ← 384 numbers for all-MiniLM-L6-v2
-```
-
-The key property that makes this useful: **texts with similar meaning
-produce vectors that are mathematically close together**, even if they
-don't share any of the same words.
-
-```
-"The cat is sleeping"    ──► vector A
-"The dog is sleeping"    ──► vector B     ← close to A (similar meaning)
-"Stock prices rose today" ──► vector C    ← far from A and B (unrelated)
-```
-
-This is the entire trick that makes semantic search possible: instead of
-matching exact words, you're comparing *meaning*, represented as
-distances between points in space.
-
-In this project, every chunk gets embedded once during indexing, and every
-user question gets embedded fresh, every time it's asked, during
-retrieval — using the exact same embedding model, so the vectors are
-directly comparable.
-
----
-
-## 11. Concept: Vector databases (ChromaDB)
-
-Once you've embedded dozens (or thousands) of chunks, you need somewhere
-to store all those vectors — and a fast way to search through them.
-
-A **vector database** is built for exactly one job: given a new vector
-(the embedded question), find the handful of stored vectors that are
-closest to it, out of potentially millions, in milliseconds.
-
-**ChromaDB** is a lightweight, beginner-friendly vector database that runs
-entirely on your machine (no server, no account, no cost) and stores, for
-every chunk:
-
-| ID | Document (the chunk's text) | Embedding |
+| Limitation | Fix | Adds |
 |---|---|---|
-| 1 | "IEEE CONTROL SYSTEMS LETTERS..." | `[0.21, -0.44, ...]` |
-| 2 | "control approach for vehicles..." | `[-0.83, 0.12, ...]` |
-| 3 | "...ϱi(t) is defined as..." | `[0.05, 0.67, ...]` |
-
-At query time, ChromaDB compares the question's embedding against every
-stored vector and returns the closest matches — this is what "storing in
-`db/`" is doing under the hood in this project's folder structure.
-
----
-
-## 12. Concept: Similarity search
-
-**Similarity search** is the actual math behind "find the closest
-vectors." Instead of comparing words, you compare *distance* (or angle)
-between vectors in high-dimensional space.
-
-```
-Question embedding
-        │
-        ▼
-┌─────────────────────────┐
-│      ChromaDB               │
-│  [chunk 1 vector]  distance: 0.81  │
-│  [chunk 2 vector]  distance: 0.14  │ ◄── closest
-│  [chunk 3 vector]  distance: 0.22  │ ◄── close
-│  [chunk 4 vector]  distance: 0.76  │
-│  [chunk 5 vector]  distance: 0.63  │
-└─────────────────────────┘
-        │
-        ▼
-   Return Top-K (e.g. top 3)
-   closest chunks
-```
-
-"Closest" is typically measured with **cosine similarity** (how aligned
-two vectors' directions are) or **Euclidean distance** (straight-line
-distance between the two points) — ChromaDB handles this calculation
-internally, so you don't have to implement the math yourself, but it's
-worth knowing that "search" here really does mean *geometry*, not text
-matching.
-
----
-
-## 13. Concept: Semantic search vs. keyword search
-
-This is the single biggest reason RAG systems use embeddings instead of a
-simple `Ctrl+F`-style search.
-
-```
-Keyword Search                     Semantic Search
-───────────────                     ───────────────
-User question                       User question
-      │                                   │
-      ▼                                   ▼
-Find EXACT words                    Find SIMILAR MEANING
-```
-
-Example: the user asks *"How do vehicles communicate?"* but the paper's
-actual heading is *"Vehicle-to-Vehicle Communication."*
-
-- **Keyword search** ❌ may fail — "communicate" and "Communication" are
-  close, but a rephrased question with genuinely different wording ("How
-  do the vehicles talk to each other?") could miss entirely.
-- **Semantic search** ✅ finds it — because the *meaning* of the question
-  and the *meaning* of that section are close in vector space, regardless
-  of exact word choice.
-
-This is exactly why the "semantic search test" questions in §20 (rephrased
-questions that avoid the paper's exact wording) are the best way to verify
-your pipeline is actually doing meaningful retrieval and not just
-accidentally matching keywords.
-
----
-
-## 14. Two phases: Indexing vs. Retrieval
-
-It's worth being explicit about which steps run **once** and which run
-**on every question**, because this is the core efficiency win over
-Project 6.
-
-### Indexing phase (runs once, right after you pick a PDF)
-
-```
-PDF
- │
- ▼
-Extract Text
- │
- ▼
-Split into Chunks
- │
- ▼
-Generate Embeddings
- │
- ▼
-Store in Vector Database
-```
-
-### Retrieval phase (runs fresh, for every single question)
-
-```
-Question
- │
- ▼
-Generate Question Embedding
- │
- ▼
-Similarity Search
- │
- ▼
-Retrieve Top-K Chunks
- │
- ▼
-Build Context Prompt
- │
- ▼
-LLM → Answer
-```
-
-In Project 6, *every* step ran on *every* question — including re-reading
-and re-injecting the entire document. Here, the expensive part (reading
-and embedding the whole document) happens exactly once, and each question
-only pays the cost of a fast vector search plus a small prompt.
-
----
-
-## 15. Case study: running this on a real research paper
-
-Theory is easy to nod along to; a real run makes the trade-offs concrete.
-Here's what actually happened testing this pipeline on a 5-page IEEE paper
-on finite-time platooning control (25,845 characters → 65 chunks):
-
-```
-Ask a question about the PDF: What is finite-time control?
-
-Retrieved Chunks
-Chunk 1: "...control approach for vehicles subjected to external
-          disturbances, utilizing a disturbance observer..."
-Chunk 2: "...[10] semi and S. G. Nersesov, 'Finite-time coordination
-          in multiagent systems...' Automatica, vol. 50..."
-Chunk 3: "...rajectory is effectively observed and tracked within a
-          finite time. Recently, based on MFAC theory, some results
-          on finite-time control were given in [13] and [14]..."
-
-Assistant: I couldn't find that information in the document.
-```
-
-```
-Ask a question about the PDF: What is the output tuning factor?
-
-Retrieved Chunks
-Chunk 1: "...ϱi(t) is defined as: ϱi(t) = sign(p̄i(t))sign(v̄i(t))ϱcon_i..."
-Chunk 2: "...output tuning factor ensures the coordinated tracking of
-          position and velocity. Below, several assumptions..."
-Chunk 3: "...The parameters involved in the FT-MFAC algorithm and the
-          output tuning factor are set as follows: η=0.05, μ=10..."
-
-Assistant: The output tuning factor is defined as:
-ϱi(t) = sign(p̄i(t))sign(v̄i(t))ϱcon_i, where ϱcon_i is a positive
-constant and ϱcon_i = ϱ+_i if sign(p̄i(t))sign(v̄i(t)) = 1, or
-ϱ−_i if sign(p̄i(t))sign(v̄i(t)) = −1.
-```
-
-The second question worked great. The first one — a question whose answer
-is genuinely present in the paper — failed. That gap is the most
-important thing this project has to teach.
-
----
-
-## 16. Why the retrieval quality wasn't great — and why that's OK
-
-### Problem 1 — Character-based chunking cuts mid-sentence
-
-Notice the first retrieved chunk in the case study starts with:
-
-```
-"...rajectory is effectively observed..."
-```
-
-— it starts mid-word ("*t*rajectory" got sliced). That's a direct symptom
-of chunking by a fixed character count with no awareness of sentence or
-paragraph boundaries: it will happily cut a sentence, a word, even a
-number in half, wherever the 500th character happens to land.
-
-### Problem 2 — The best-matching chunk wasn't ranked first
-
-For *"What is finite-time control?"*, Chunk 3 — which actually mentions
-*"finite-time control"* directly — was more relevant than Chunk 1, yet
-Chunk 1 was returned first. Simple embedding + nearest-neighbor search
-doesn't guarantee the most relevant result lands at the very top; it just
-guarantees the top-K are the *closest*, not necessarily the *best*.
-
-### Problem 3 — The LLM only ever sees the top 3 chunks
-
-The prompt sent to the LLM was roughly `Chunk 1 + Chunk 2 + Chunk 3 +
-Question`. If none of those three chunks happen to contain a clean
-definition, the LLM has no way to answer — and correctly says so, exactly
-as the Project 6 system prompt instructed it to. **That refusal is a
-success, not a bug** — it means hallucination prevention is working
-exactly as designed, even when retrieval itself came up short.
-
-### Problem 4 — Fixed-size chunks split ideas in half
-
-```
-Chunk 12: "Finite-time control guar..."
-Chunk 13: "...antees convergence."
-```
-
-Neither chunk alone contains the whole idea, so neither one is likely to
-be judged "close" to a question about that idea — the meaning was
-literally severed by an arbitrary character cutoff.
-
-### The bigger picture
-
-Real production systems (Google, OpenAI, Anthropic, and friends) don't
-chunk by a raw character count. They chunk by paragraphs, headings,
-sections, and semantic or token-aware boundaries — and layer additional
-steps on top of raw vector search (re-ranking, hybrid search, metadata
-filtering) to correct exactly the kind of mismatch seen above.
-
-```
-What this project builds            What real production RAG builds
-
-PDF                                   PDF
- │                                     │
- ▼                                     ▼
-Character Chunks                     Layout Parser
- │                                     │
- ▼                                     ▼
-Embeddings                           Section Detection
- │                                     │
- ▼                                     ▼
-Vector Search                        Paragraph Chunking
- │                                     │
- ▼                                     ▼
-LLM                                   Metadata
-                                       │
-                                       ▼
-                                     Embeddings
-                                       │
-                                       ▼
-                                     Vector DB
-                                       │
-                                       ▼
-                                     Retriever
-                                       │
-                                       ▼
-                                     Re-ranker
-                                       │
-                                       ▼
-                                     LLM
-```
-
-This project was never meant to nail retrieval quality on the first try —
-it was built to teach *how a vector database and semantic search actually
-work, end to end*. On that goal, it succeeds completely: you now
-understand `embedding → vector → similarity search`, which is the
-foundation every later improvement builds on.
-
----
-
-## 17. Honest rating
-
-| Lens | Rating | Why |
-|---|---|---|
-| **As a learning project** | 8.5 / 10 | You built every core piece of a real RAG pipeline yourself — chunking, embeddings, vector storage, similarity search, retrieval, and grounded generation — and you can see exactly where and why it falls short. |
-| **As a production RAG system** | 4 / 10 | Naive character-based chunking, no re-ranking, no metadata, no hybrid search — all things a real deployed system needs. |
-
-Both ratings are fine to hold at once. The gap between them *is the
-syllabus* for Projects 8–12 (§21).
-
----
-
-## 18. Current limitations
-
-This project intentionally uses a simple implementation to teach the
-fundamentals clearly, before adding complexity. Known limitations:
-
-- Fixed character-based chunking (no sentence/paragraph awareness)
-- No metadata (no page numbers, no section labels)
-- No reranking of retrieved chunks
-- No hybrid search (semantic search only — no exact keyword fallback)
-- No persistent-indexing optimizations (re-embeds from scratch each run)
-- Top-K retrieval is fixed and simple — no adaptive retrieval
-
----
-
-## 19. Debugging: seeing what got retrieved
-
-While building this, printing the retrieved chunks for every question was
-essential for understanding *why* an answer was right or wrong (exactly
-how the mismatches in §16 were diagnosed). Before pushing a project like
-this to GitHub, it's worth gating that behind a flag so end users only see
-the final answer, while you can still flip it on to inspect retrieval:
-
-```python
-DEBUG = True
-
-...
-
-if DEBUG:
-    print("\nRetrieved Chunks\n")
-    for i, chunk in enumerate(retrieved_chunks, start=1):
-        print(f"Chunk {i}\n{'-'*60}\n{chunk}\n")
-```
-
-With `DEBUG = False`, the app looks polished for a demo or a portfolio;
-with `DEBUG = True`, you get the exact diagnostic view used to write §16.
-
----
-
-## 20. Good test questions for your own PDF
-
-A useful way to stress-test a RAG pipeline on any document — swap in your
-own PDF and try a spread like this:
-
-**🟢 Easy — should definitely work**
-What is the title of the paper? Who are the authors? What problem does it
-solve? What is the main contribution?
-
-**🟡 Medium — requires real retrieval from the methodology**
-Explain the proposed method. What equations are introduced? What
-assumptions are made? Explain a specific theorem or lemma by name.
-
-**🔴 Hard — tests whether semantic search is actually working**
-Explain the stability/convergence analysis. What is the proof of a named
-theorem? How does the proposed method differ from prior work? What are
-the limitations of the approach?
-
-**🟣 Should return "I couldn't find that information"**
-Questions about things a paper like this would plausibly *not* contain —
-a training dataset, a GPU used, an accuracy percentage, a GitHub link, an
-author's email. If your system confidently answers these anyway, that's a
-hallucination-prevention failure worth investigating.
-
-**🔥 Semantic search stress tests — best kind**
-Ask the same underlying question using *different words* than the paper
-uses. If these come back correct, your embeddings are doing real
-semantic matching, not just accidentally overlapping keywords. e.g.
-*"How do the vehicles communicate with each other?"*, *"Why is fast
-convergence important here?"*, *"Compare this to traditional control
-methods."*
-
-**⭐ The best single test**
-*"Explain this paper to me like I'm a first-year engineering student."*
-This forces the retriever to pull from multiple chunks rather than one
-lucky match — a strong signal of whether the whole pipeline works
-together, not just one part of it.
-
----
-
-## 21. Roadmap: where this goes next
-
-Projects 1–6 taught how to *interact* with an LLM. Project 7 taught how to
-*extend an LLM's knowledge efficiently*. Everything after this project
-sharpens retrieval quality specifically:
-
-| Project | Adds | Fixes |
-|---|---|---|
-| **8** | Sentence-aware / recursive / token-aware chunking | Chunks that cut mid-sentence or mid-idea (§16, Problems 1 & 4) |
-| **9** | Metadata: page numbers, section labels, document source | No way to cite *where* an answer came from |
-| **10** | Re-ranking | Top-K vectors that are "closest" but not "best" (§16, Problem 2) |
-| **11** | Hybrid search (BM25 + vector search) | Cases where exact keyword matching would've done better than pure semantic similarity |
-| **12** | Agentic RAG | A static single retrieval step — instead the LLM can decide to retrieve again, search a different document, or ask a follow-up question |
-
-Each of these projects targets one specific weakness surfaced by this
-project's honest 4/10 production-readiness score — nothing here is
-theoretical; every future addition maps directly back to a concrete
-failure you can point to in §16.
-
----
-
-## 22. License & author
-
-This project is licensed under the MIT License.
-
-**Binay Kushwaha** — building AI Engineering projects from scratch, one
-concept at a time.
-
-⭐ If this helped you understand RAG, consider starring the repository.
+| Naive chunk boundaries | Sentence-aware / recursive / token-aware chunking | Structural awareness of the source text |
+| Rank ≠ relevance | Re-ranking (cross-encoder over the top-N candidates) | A second, more expensive but more accurate relevance pass |
+| No source attribution | Metadata (page numbers, section headers) | Ability to cite where an answer came from |
+| Semantic-only search misses exact terms | Hybrid search (BM25 + vector search) | Keyword precision alongside semantic recall |
+| Static single retrieval | Agentic RAG | The model can decide to retrieve again, refine the query, or query a different index |
+
+Each of these is a self-contained, incremental improvement over the
+pipeline described here — none of them require rearchitecting the core
+indexing/retrieval split in §2.
