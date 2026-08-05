@@ -1,0 +1,53 @@
+# Virtual Environment
+.venv/
+
+# Environment Variables
+.env
+
+# Python Cache
+__pycache__/
+*.pyc
+
+# Chroma Database
+db/
+
+# VS Code
+.vscode/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Testing
+test.py
+
+
+
+
+
+# Virtual Environment
+.venv/
+
+# Environment Variables
+.env
+
+# Chroma Database
+db/
+
+# Testing
+test.py
+
+# Python Cache
+__pycache__/
+*.pyc
+
+# VS Code
+.vscode/
+
+# macOS
+.DS_Store
